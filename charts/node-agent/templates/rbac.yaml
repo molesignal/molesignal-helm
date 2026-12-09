@@ -1,0 +1,51 @@
+{{- /*
+Read-only Kubernetes API access for network attribution, the same as the agent's manifest: this
+node's Pods (the agent filters by spec.nodeName; RBAC cannot), the ReplicaSets and Jobs that own
+them (to name their Deployment or CronJob), and the kube-system namespace, whose UID is the cluster
+id. Nothing is written.
+*/ -}}
+{{- if .Values.kubernetesApi.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "node-agent.fullname" . }}
+  labels:
+    {{- include "node-agent.labels" . | nindent 4 }}
+  {{- with include "node-agent.annotations" (dict "ctx" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "node-agent.fullname" . }}
+  labels:
+    {{- include "node-agent.labels" . | nindent 4 }}
+  {{- with include "node-agent.annotations" (dict "ctx" .) }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "node-agent.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "node-agent.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

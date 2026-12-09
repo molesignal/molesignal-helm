@@ -127,7 +127,25 @@ Fixed, not values: the agent does not work without them.
 | `dnsPolicy: ClusterFirstWithHostNet` | cluster names still resolve, for an intake inside the cluster |
 
 The kubelet's read-only port (`127.0.0.1:10255`), reached through the node's network, gives pod names
-and namespaces. Where it is off those fields are missing, and `doctor` warns.
+and namespaces. Where it is off those fields are missing, and `doctor` warns. With network observation on
+(`MS_NPM_TCP_ENABLED`), the Kubernetes API below takes its place for network records.
+
+### Kubernetes API
+
+`kubernetesApi.enabled` (on by default, like the agent's manifest) lets the agent read this node's Pods
+for network attribution: Pod names, the node, the cluster id (the UID of `kube-system`) and each Pod's
+workload, a ReplicaSet's Deployment or a Job's CronJob. The agent only watches while network observation
+is on. The chart then creates:
+
+| Object | Grants |
+| --- | --- |
+| ClusterRole, ClusterRoleBinding | `get/list/watch` pods (the agent asks for `spec.nodeName=<its node>` only; RBAC cannot narrow by field), `get` replicasets and jobs (to climb to the Deployment or CronJob), `get` the `kube-system` namespace. Nothing is written. |
+| `automountServiceAccountToken: true` on the agent's pods | the token for those calls; the service account itself still mounts none into other pods |
+| `MS_K8S_NODE_NAME` from `spec.nodeName` | the node's name, which may differ from its host name |
+
+Without a permission the agent degrades rather than stops: a forbidden owner lookup keeps the ReplicaSet or
+Job as the workload, and the quality records report `kubernetes_api` as degraded with the reason. Off, the
+chart sets `MS_K8S_API=off` and creates no RBAC; Pod names then come from the kubelet only.
 
 ### Host mounts
 
@@ -145,6 +163,7 @@ Every mount is read-only except the state directory. Each has a fixed place in t
 | `hostMounts.kmsg` | `/dev/kmsg` | SysRq stack output for hung-task and soft-lockup events | the events go out with an error text for the stacks |
 | `hostMounts.dockerSocket` | `/var/run/docker.sock` | container names on Docker nodes | names missing on Docker nodes; nothing changes on containerd nodes |
 | `state.hostPath` | `/var/lib/molesignal-node-agent` (read-write) | the spool of undelivered batches, AutoTracing cool-downs | every new pod loses what the old one had not sent |
+| `instanceLock.hostPath` | `/run/molesignal-node-agent` (read-write) | the host-wide instance lock `agent.lock`, shared with a systemd install, so one agent collects per node; a second exits with code 75 and names the holder | **required**: the agent cannot create it on a read-only root |
 | Secret | `/etc/molesignal-node-agent/token` (0400) | the bearer token | the agent does not start |
 
 ### Capabilities
@@ -211,7 +230,8 @@ version supports it.
 | The pod exits at once with another `MS_*` or `agent.` / `export.` message | A setting the agent refuses; `kubectl logs` names it. `validate-config` prints what it read. |
 | `hostPath type check failed: /etc/machine-id` (or `/dev/kmsg`, `/sys/fs/cgroup`) | The node keeps it elsewhere: set `hostMounts.<name>.hostPath`, or switch the mount off where that is allowed. |
 | Collectors reported as degraded | `doctor` says why: a mount switched off, no BTF, a kernel without the hook, or an LSM in the way (see [Capabilities](#capabilities)). |
-| No pod names or namespaces on the data | The kubelet's read-only port is off on that node. |
+| No pod names or namespaces on the data | The kubelet's read-only port is off on that node, and the Kubernetes API is off or refused (its quality records say why). |
+| The pod exits with code 75, `another agent holds the host instance lock` | Another agent already runs on that node (a systemd install, or a second release with the same `instanceLock.hostPath`). |
 | Not scheduled because of the priority class | See **Priority** above. |
 | `helm install` fails with `node-agent:` | A guard refused the values; the message says what to change. |
 
@@ -259,6 +279,8 @@ The table is generated from `values.yaml` (`python3 scripts/gen-values-doc.py`).
 | `hostMounts.kmsg` | object | `{"enabled":true,"hostPath":"/dev/kmsg"}` | `/dev/kmsg`, read-only: the kernel's SysRq stack output for hung-task and soft-lockup events. Off, those events still go out, with an error text for the stacks. |
 | `hostMounts.dockerSocket` | object | `{"enabled":true,"hostPath":"/var/run/docker.sock"}` | `/var/run/docker.sock`, read-only: container names on Docker nodes. Harmless where it does not exist (containerd nodes); switch it off to keep the socket out of the pod. Off, container names are missing on Docker nodes. |
 | `state.hostPath` | string | `"/var/lib/molesignal-node-agent"` | Directory of the node for the agent's state (`MS_STATE_DIR`, mounted read-write at `/var/lib/molesignal-node-agent`): the write-ahead spool of batches not yet delivered and the cool-down state of AutoTracing, so that a new pod sends what the old one could not. Created when missing. Give a second release on the same nodes a directory of its own. |
+| `instanceLock.hostPath` | string | `"/run/molesignal-node-agent"` | Directory of the node for the agent's host-wide single-instance lock (`agent.lock`, mounted read-write at `/run/molesignal-node-agent`, the agent's default `MS_RUN_DIR`). A systemd install on the same node uses the same directory, so only one agent collects there: a second one refuses to start (exit code 75) and logs which one holds the lock. Required: the agent cannot run without it on a read-only root. Created when missing. |
+| `kubernetesApi.enabled` | bool | `true` | Read this node's Pods from the Kubernetes API for network (NPM) attribution: Pod names, the node, the cluster id and each Pod's workload (a ReplicaSet's Deployment, a Job's CronJob), in place of the kubelet's read-only port. Creates a ClusterRole and a ClusterRoleBinding with read-only access (`get/list/watch` pods, `get` replicasets, jobs and the `kube-system` namespace), mounts the service account token into the agent's pods and passes the node name (`MS_K8S_NODE_NAME`). The agent only watches while NPM is on (`MS_NPM_TCP_ENABLED`, see `config.extra`). Off, the chart sets `MS_K8S_API=off` and creates no RBAC. |
 | `securityContext` | object | `{"privileged":false,"runAsUser":0,"readOnlyRootFilesystem":true,"allowPrivile...` | Container security context. Not privileged: every capability is dropped and only these are added back. Running as root is needed for BPF and for reading other processes' `/proc`, and the root filesystem stays read-only. For SELinux add `seLinuxOptions: {type: spc_t}`; where the node's AppArmor profile blocks BPF or debugfs, `appArmorProfile: {type: Unconfined}`. Full SysRq stacks need `privileged: true`, because runtimes mount `/proc/sysrq-trigger` read-only otherwise. Lists replace, so a changed `capabilities.add` has to repeat the ones it keeps. |
 | `podSecurityContext` | object | `{}` | Pod security context. Empty on purpose, and `fsGroup` is refused: with it the kubelet makes the token group-readable, and the agent does not start with such a token. |
 | `readinessProbe` | object | `{"exec":{"command":["molesignal-node-agent","health-check","--endpoint","read...` | Readiness probe: `/readyz` through the agent's own client, because the endpoint only listens on loopback. Not ready while it shuts down. |
@@ -276,7 +298,7 @@ The table is generated from `values.yaml` (`python3 scripts/gen-values-doc.py`).
 | `serviceAccount.create` | bool | `true` | Create a service account. |
 | `serviceAccount.name` | string | `""` | Name of the service account. Defaults to the full name. |
 | `serviceAccount.annotations` | object | `{}` | Annotations for the service account. |
-| `serviceAccount.automount` | bool | `false` | Mount the service account token into the pods. The agent does not call the Kubernetes API (pod names come from the kubelet's read-only port), so it is off. |
+| `serviceAccount.automount` | bool | `false` | Mount the service account token into the pods, also when `kubernetesApi.enabled` is off. With it on, the token is mounted into the agent's pods whatever this says; the account itself never mounts one into other pods. |
 | `extraEnv` | list | `[]` | Extra environment variables for the agent, for example a proxy. Set `MS_*` variables in `config` instead. |
 | `extraEnvFrom` | list | `[]` | Extra `envFrom` sources for the agent. |
 | `extraVolumes` | list | `[]` | Extra volumes for the pods. |
