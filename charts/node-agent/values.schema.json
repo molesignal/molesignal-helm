@@ -133,6 +133,20 @@
         "hostPath": { "$ref": "#/$defs/absolutePath" }
       }
     },
+    "instanceLock": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hostPath": { "$ref": "#/$defs/absolutePath" }
+      }
+    },
+    "kubernetesApi": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "securityContext": { "type": "object" },
     "podSecurityContext": { "type": "object" },
     "readinessProbe": { "type": "object" },

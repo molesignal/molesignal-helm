@@ -34,7 +34,7 @@ RELEASE = "molesignal"
 ENDPOINT = "https://intake.molesignal.example"
 TOKEN = "an-agent-bearer-token-0123456789abcdefghijklmnop"
 
-# The agent's manifest (deploy/kubernetes/node-agent.yaml of molesignal-node-agent, 2026-11-24), which
+# The agent's manifest (deploy/kubernetes/node-agent.yaml of molesignal-node-agent, 2026-12-10), which
 # the chart mirrors. Kept here
 # rather than read from that repository, which CI does not check out. A difference between the two
 # has to be deliberate: change this together with the chart, and say why in the CHANGELOG.
@@ -64,6 +64,7 @@ MANIFEST_RESOURCES = {"requests": {"cpu": "50m", "memory": "96Mi"}, "limits": {"
 MANIFEST_MOUNTS = [
     {"name": "token", "mountPath": "/etc/molesignal-node-agent", "readOnly": True},
     {"name": "state", "mountPath": "/var/lib/molesignal-node-agent"},
+    {"name": "run", "mountPath": "/run/molesignal-node-agent"},
     {"name": "machine-id", "mountPath": "/etc/machine-id", "readOnly": True},
     {"name": "os-release", "mountPath": "/etc/os-release", "readOnly": True},
     {"name": "btf", "mountPath": "/sys/kernel/btf", "readOnly": True},
@@ -75,6 +76,7 @@ MANIFEST_MOUNTS = [
 ]
 MANIFEST_HOST_VOLUMES = [
     {"name": "state", "hostPath": {"path": "/var/lib/molesignal-node-agent", "type": "DirectoryOrCreate"}},
+    {"name": "run", "hostPath": {"path": "/run/molesignal-node-agent", "type": "DirectoryOrCreate"}},
     {"name": "machine-id", "hostPath": {"path": "/etc/machine-id", "type": "File"}},
     {"name": "os-release", "hostPath": {"path": "/etc/os-release", "type": "File"}},
     {"name": "btf", "hostPath": {"path": "/sys/kernel/btf", "type": ""}},
@@ -87,6 +89,14 @@ MANIFEST_HOST_VOLUMES = [
 MANIFEST_ENV = [
     {"name": "MS_TOKEN_PATH", "value": "/etc/molesignal-node-agent/token"},
     {"name": "MS_STATE_DIR", "value": "/var/lib/molesignal-node-agent"},
+    {"name": "MS_K8S_NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}},
+]
+# The manifest's ClusterRole: read-only, for network attribution.
+MANIFEST_RULES = [
+    {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]},
+    {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]},
+    {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["get"]},
+    {"apiGroups": [""], "resources": ["namespaces"], "resourceNames": ["kube-system"], "verbs": ["get"]},
 ]
 MANIFEST_CONFIG = {"MS_ENDPOINT": ENDPOINT, "MS_LOG_FORMAT": "json", "MS_HEALTH_ADDR": "127.0.0.1:9102", "MS_DROPWATCH_FILTER": "tcp"}
 
@@ -136,8 +146,9 @@ def install() -> None:
     check(m.returncode == 0, "renders", m.stderr)
     integrity(m, "node-agent")
     check(
-        m.kinds() == sorted([("ConfigMap", FULL), ("DaemonSet", FULL), ("ServiceAccount", FULL)]),
-        "creates exactly a ConfigMap, a DaemonSet and a ServiceAccount: with an existing Secret the chart makes none",
+        m.kinds()
+        == sorted([("ClusterRole", FULL), ("ClusterRoleBinding", FULL), ("ConfigMap", FULL), ("DaemonSet", FULL), ("ServiceAccount", FULL)]),
+        "creates exactly a ConfigMap, a DaemonSet, a ServiceAccount and its read-only API role: with an existing Secret the chart makes none",
         str(m.kinds()),
     )
     check(
@@ -174,8 +185,9 @@ def manifest() -> None:
     check(spec["terminationGracePeriodSeconds"] == 30, "30 seconds to drain")
     check(spec["priorityClassName"] == "system-node-critical", "system-node-critical")
     check(spec["tolerations"] == [{"operator": "Exists"}], "tolerates every taint")
-    check(spec["serviceAccountName"] == FULL and spec["automountServiceAccountToken"] is False, "its own service account, without a token")
-    check(m.get("ServiceAccount", FULL)["automountServiceAccountToken"] is False, "and the account does not mount one either")
+    check(spec["serviceAccountName"] == FULL and spec["automountServiceAccountToken"] is True, "its own service account, with a token for the Kubernetes API")
+    check(m.get("ServiceAccount", FULL)["automountServiceAccountToken"] is False, "the account itself mounts none into other pods")
+    check(m.get("ClusterRole", FULL)["rules"] == MANIFEST_RULES, "the same read-only rules", json.dumps(m.get("ClusterRole", FULL)["rules"]))
     check(ds["spec"]["updateStrategy"] == {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1}}, "one node at a time")
     check(main["securityContext"] == MANIFEST_SECURITY_CONTEXT, "the same security context: not privileged, the nine capabilities, read-only root", json.dumps(main["securityContext"]))
     check("securityContext" not in spec, "no pod security context, so no fsGroup that would open up the token")
@@ -268,7 +280,7 @@ def host_mounts() -> None:
     none = render(values(hostMounts={key: {"enabled": False} for key in OPTIONAL_MOUNTS}))
     integrity(none, "every optional mount off")
     names = [vm["name"] for vm in agent(none)["volumeMounts"]]
-    check(names == ["token", "state", "machine-id"], "with all of them off, the token, the state and the machine-id remain", str(names))
+    check(names == ["token", "state", "run", "machine-id"], "with all of them off, the token, the state, the lock and the machine-id remain", str(names))
 
     moved = render(values(hostMounts={"dockerSocket": {"hostPath": "/run/docker.sock"}, "machineId": {"hostPath": "/var/lib/dbus/machine-id"}}, state={"hostPath": "/data/molesignal"}))
     volumes = {v["name"]: v for v in pod_spec(daemonset(moved))["volumes"]}
@@ -285,6 +297,38 @@ def host_mounts() -> None:
     )
     refuses("machine-id cannot be switched off", "Additional property enabled is not allowed", values(hostMounts={"machineId": {"enabled": False}}))
     refuses("a host path is absolute", "hostPath", values(), ["hostMounts.kmsg.hostPath=dev/kmsg"])
+
+
+def kubernetes_api() -> None:
+    section("node-agent · Kubernetes API and the instance lock")
+    m = render(values())
+    binding = m.get("ClusterRoleBinding", FULL)
+    check(binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": FULL}, "the binding grants the chart's role")
+    check(binding["subjects"] == [{"kind": "ServiceAccount", "name": FULL, "namespace": "molesignal"}], "to the agent's service account in the release's namespace")
+    check("MS_K8S_API" not in config_of(m), "on, the agent decides from the cluster it runs in (MS_K8S_API left to `auto`)")
+
+    own = render(values(serviceAccount={"create": False, "name": "observability"}))
+    check(own.get("ClusterRoleBinding", FULL)["subjects"][0]["name"] == "observability", "an existing service account is the one bound")
+
+    off = render(values(kubernetesApi={"enabled": False}))
+    integrity(off, "kubernetesApi off")
+    check(not off.of("ClusterRole") and not off.of("ClusterRoleBinding"), "off, no RBAC at all")
+    check(config_of(off)["MS_K8S_API"] == "off", "and the agent is told not to watch")
+    check(pod_spec(daemonset(off))["automountServiceAccountToken"] is False, "no token is mounted")
+    check("MS_K8S_NODE_NAME" not in env_of(agent(off)), "and no node name is passed")
+    token = render(values(kubernetesApi={"enabled": False}, serviceAccount={"automount": True}))
+    check(pod_spec(daemonset(token))["automountServiceAccountToken"] is True, "`serviceAccount.automount` still mounts one on request")
+    refuses("the chart owns MS_K8S_API", "which the chart sets itself", values(config={"extra": {"MS_K8S_API": "on"}}))
+    refuses("and MS_RUN_DIR, which must name the lock mount", "which the chart sets itself", values(config={"extra": {"MS_RUN_DIR": "/tmp"}}))
+
+    moved = render(values(instanceLock={"hostPath": "/var/run/molesignal"}))
+    volumes = {v["name"]: v for v in pod_spec(daemonset(moved))["volumes"]}
+    mounts = {vm["name"]: vm["mountPath"] for vm in agent(moved)["volumeMounts"]}
+    check(
+        volumes["run"]["hostPath"] == {"path": "/var/run/molesignal", "type": "DirectoryOrCreate"} and mounts["run"] == "/run/molesignal-node-agent",
+        "the lock directory can move on the node; in the container it stays the agent's default MS_RUN_DIR",
+    )
+    refuses("the lock directory is absolute", "hostPath", values(), ["instanceLock.hostPath=run/x"])
 
 
 def token() -> None:
@@ -503,4 +547,4 @@ def packaging() -> None:
             check(not any(n.startswith("node-agent/ci/") for n in names), "leaves the CI values out")
 
 
-SCENARIOS = [install, manifest, config, host_mounts, token, namespace_and_priority, options, guards, notes, metadata, lint_all, packaging]
+SCENARIOS = [install, manifest, config, host_mounts, kubernetes_api, token, namespace_and_priority, options, guards, notes, metadata, lint_all, packaging]

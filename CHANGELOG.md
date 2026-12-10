@@ -10,6 +10,34 @@ breaking changes; they are collected under **Upgrade notes**.
 
 ## [Unreleased]
 
+## [node-agent 0.2.0] - Unreleased
+
+Follows `deploy/kubernetes/node-agent.yaml` of molesignal-node-agent as of 2026-12-10: the host instance
+lock (in its commit `58ec5d3`) and the Kubernetes API watch for network attribution (not yet committed
+there). Still deploys `molesignal/molesignal-node-agent:0.1.0`, which predates both: it ignores the new
+variables and the lock directory, so the chart works with it, and the next agent release needs this
+version. Neither has been installed on a real cluster yet.
+
+### Added
+
+- **The host instance lock** (`instanceLock.hostPath`, `/run/molesignal-node-agent` on the node, mounted
+  read-write at the agent's default `MS_RUN_DIR`). Agent releases with the lock need it: on a read-only
+  root they cannot create the directory and do not start. A systemd install on the same node shares the
+  directory, so only one agent collects there.
+- **Read-only Kubernetes API access for network attribution** (`kubernetesApi.enabled`, on by default like
+  the manifest): a ClusterRole and ClusterRoleBinding (`get/list/watch` pods, `get` replicasets, jobs and
+  the `kube-system` namespace), the service account token mounted into the agent's pods, and
+  `MS_K8S_NODE_NAME` from `spec.nodeName`. The agent only watches while network observation
+  (`MS_NPM_TCP_ENABLED`) is on. Off, the chart sets `MS_K8S_API=off` and creates no RBAC.
+- `config.extra` refuses `MS_RUN_DIR`, `MS_K8S_API` and `MS_K8S_NODE_NAME`, which the chart sets.
+
+### Upgrade notes
+
+- The upgrade creates two cluster-scoped objects named after the release and mounts a service account
+  token into the agent's pods. Set `kubernetesApi.enabled: false` to keep neither.
+- A second release on the same nodes needs its own `instanceLock.hostPath` only if it is meant to run
+  beside the first; with the same directory the second agent refuses to start, which is the point.
+
 ## [node-agent 0.1.0] - 2026-11-24
 
 First release. Deploys `molesignal/molesignal-node-agent:0.1.0`, a multi-architecture image for

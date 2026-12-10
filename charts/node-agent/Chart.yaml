@@ -10,7 +10,7 @@ type: application
 # agent. Bump `version` for every chart change. `appVersion` is the default image tag:
 # unlike the server and the Probe Agent, the node agent is released with SemVer tags, so
 # the chart pins one. See docs/versioning.md.
-version: 0.1.0
+version: 0.2.0
 appVersion: "0.1.0"
 
 kubeVersion: ">=1.27.0-0"
@@ -50,4 +50,6 @@ annotations:
       url: https://github.com/molesignal/molesignal-node-agent
   artifacthub.io/changes: |
     - kind: added
-      description: First release, a DaemonSet in standalone token mode
+      description: The host instance lock directory, required by agent releases that have the lock
+    - kind: added
+      description: Read-only Kubernetes API access (ClusterRole, token, node name) for network attribution

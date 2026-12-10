@@ -7,6 +7,7 @@ exec, inside the same network namespace.
 */ -}}
 {{- $tokenDir := include "node-agent.tokenDir" . -}}
 {{- $stateDir := include "node-agent.stateDir" . -}}
+{{- $runDir := include "node-agent.runDir" . -}}
 {{- $mounts := include "node-agent.enabledHostMounts" . | fromJsonArray -}}
 {{- $priority := include "node-agent.priorityClassName" . -}}
 apiVersion: apps/v1
@@ -42,7 +43,8 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "node-agent.serviceAccountName" . }}
-      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      # The Kubernetes API watch needs the token; it is mounted into the agent's pods only.
+      automountServiceAccountToken: {{ or .Values.kubernetesApi.enabled .Values.serviceAccount.automount }}
       {{- with include "node-agent.imagePullSecrets" . }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -88,6 +90,13 @@ spec:
               value: {{ $tokenDir }}/token
             - name: MS_STATE_DIR
               value: {{ $stateDir }}
+            {{- if .Values.kubernetesApi.enabled }}
+            # Watch only this node's Pods, whatever the node's host name.
+            - name: MS_K8S_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -113,6 +122,9 @@ spec:
               readOnly: true
             - name: state
               mountPath: {{ $stateDir }}
+            # Host-wide single-instance lock, shared with a systemd install.
+            - name: run
+              mountPath: {{ $runDir }}
             {{- range $mounts }}
             - name: {{ .name }}
               mountPath: {{ .mountPath }}
@@ -135,6 +147,10 @@ spec:
         - name: state
           hostPath:
             path: {{ .Values.state.hostPath }}
+            type: DirectoryOrCreate
+        - name: run
+          hostPath:
+            path: {{ .Values.instanceLock.hostPath }}
             type: DirectoryOrCreate
         {{- range $mounts }}
         - name: {{ .name }}

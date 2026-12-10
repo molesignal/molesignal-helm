@@ -133,6 +133,11 @@ Fixed: they are what the agent looks for, and what `MS_TOKEN_PATH` and `MS_STATE
 /var/lib/molesignal-node-agent
 {{- end -}}
 
+{{/* The agent's default `MS_RUN_DIR`: where the host-wide instance lock lives. */}}
+{{- define "node-agent.runDir" -}}
+/run/molesignal-node-agent
+{{- end -}}
+
 {{/*
 The host mounts, in the order of the agent's manifest: value key, volume name, path in the
 container, hostPath type. machineId has no `enabled`: it is always mounted.
@@ -181,6 +186,7 @@ agent uses its default; an empty string is kept, because for some variables it m
 {{- if not (kindIs "invalid" $list) }}{{ $_ := set $env $name (join "," $list) }}{{ end -}}
 {{- end -}}
 {{- if not (kindIs "invalid" $c.legacyMetrics) }}{{ $_ := set $env "MS_COMPATIBILITY_LEGACY_METRICS" ($c.legacyMetrics | toString) }}{{ end -}}
+{{- if not .Values.kubernetesApi.enabled }}{{ $_ := set $env "MS_K8S_API" "off" }}{{ end -}}
 {{- range $k, $v := $c.extra }}{{ $_ := set $env $k ($v | toString) }}{{ end -}}
 {{- toJson $env -}}
 {{- end -}}
@@ -189,7 +195,8 @@ agent uses its default; an empty string is kept, because for some variables it m
 {{- define "node-agent.managedEnv" -}}
 ["MS_ENDPOINT", "MS_TOKEN_PATH", "MS_STATE_DIR", "MS_LOG_LEVEL", "MS_LOG_FORMAT", "MS_HEALTH_ADDR",
  "MS_SHUTDOWN_TIMEOUT_MS", "MS_COLLECTORS_ALLOW", "MS_COLLECTORS_DENY", "MS_DROPWATCH_FILTER",
- "MS_NETDEV_EVENTS_DEVICES", "MS_NETDEV_HW_DEVICES", "MS_NETDEV_DCB_DEVICES", "MS_COMPATIBILITY_LEGACY_METRICS"]
+ "MS_NETDEV_EVENTS_DEVICES", "MS_NETDEV_HW_DEVICES", "MS_NETDEV_DCB_DEVICES", "MS_COMPATIBILITY_LEGACY_METRICS",
+ "MS_RUN_DIR", "MS_K8S_API", "MS_K8S_NODE_NAME"]
 {{- end -}}
 
 {{/*
@@ -233,7 +240,7 @@ Fails the render early, with a message that says what to change.
 {{- $managed := include "node-agent.managedEnv" . | fromJsonArray -}}
 {{- range $k, $_ := $c.extra -}}
 {{- if has $k $managed -}}
-{{- fail (printf "node-agent: `config.extra` sets %s, which the chart sets itself: use the value of `config` (or `endpoint`) that writes it." $k) -}}
+{{- fail (printf "node-agent: `config.extra` sets %s, which the chart sets itself: use the value that writes it (in `config`, or `endpoint`, `kubernetesApi`, `instanceLock`)." $k) -}}
 {{- end -}}
 {{- end -}}
 {{- $shutdown := ternary 10000 ($c.shutdownTimeoutMs | int64) (kindIs "invalid" $c.shutdownTimeoutMs) -}}
